@@ -70,19 +70,24 @@ def write_checkin_state(date_str, path=None):
 
 
 def should_skip_notify(final_results, failed_count, total, notify_enabled=True,
-                       notify_only_failure=False):
+                       notify_only_failure=False, skip_all_done=False):
     """判断本轮是否跳过通知，返回 (skip, reason)。
 
-    抽成纯函数便于单测。重复触发（手动重跑或定时补触发）时，若全部账号
-    此前已签到（未真正领取），应跳过重复推送，避免一天收到多条内容相同的通知。
+    抽成纯函数便于单测。
+
+    默认（skip_all_done=False）每轮运行结束都要推送：签到成功还是失败、
+    各账号当前积分多少，是用户每轮都需要的观测结果，不能因为「今日已签到」
+    就把整轮通知吞掉。确实想避免一天多条重复通知时，可显式设
+    NOTIFY_SKIP_ALL_DONE=true 恢复旧的去重行为。
     """
     if not notify_enabled:
         return True, "已按输入关闭通知（NOTIFY_ENABLED=false）"
     if notify_only_failure and failed_count == 0:
         return True, "所有账号签到成功，跳过推送通知（NOTIFY_ONLY_FAILURE=true）"
-    already_done_count = len([r for r in final_results if r and r.get('already_done')])
-    if failed_count == 0 and already_done_count == total:
-        return True, "本次全部账号均为「今日已签到」，跳过重复推送"
+    if skip_all_done:
+        already_done_count = len([r for r in final_results if r and r.get('already_done')])
+        if failed_count == 0 and already_done_count == total:
+            return True, "本次全部账号均为「今日已签到」，跳过重复推送（NOTIFY_SKIP_ALL_DONE=true）"
     return False, ""
 
 # 模块级配置（供导入复用与测试；语义与原 __main__ 定义保持一致）
@@ -541,6 +546,216 @@ NEW_CLAIM_KEYWORD = "去签到"
 # 避免把「1,500 积分」「1.500 积分」这类其它档位误判为目标奖励
 REWARD_PATTERN = re.compile(r"(?<![\d.,])500\s*(?:积分|分)")
 
+# ---- Cap PoW 时序参数 ----
+# 实测（2026-12-21 日志）：同机两个 Chrome 并发跑 Cap 时，账号2 的 PoW 约 34 秒
+# 完成、账号1 拖到 131 秒才 solve。而原实现只等 120 秒，等不到就当失败；
+# 更关键的是前端那次「无 token 提交」已被服务端 400 拒绝，之后没有任何补提交，
+# 账号即便后来算出了 token 也照样判失败。下面几个参数服务于「等够 + 补提交」。
+POLL_WINDOW_NEW_UI = 240          # 新版签到确认窗口（覆盖 PoW 普遍偏慢的账号）
+CAP_RESUBMIT_LIMIT = 3            # PoW 完成后补提交签到的最多次数
+CAP_RESUBMIT_INTERVAL = 8         # 两次补提交之间的最小间隔（秒）
+CAP_RESUBMIT_EXTEND = 60          # 每次补提交后延长确认窗口的秒数
+# ---- Cap 组件挂载等待参数（v3.0）----
+# 2026-12-22 的失败账号日志为「弹窗容器: True | Cap组件: False」「Cap 状态: no-widget」：
+# cap-widget 从未渲染，PoW 根本没开始，此时再等 trigger、等 solve 事件都不会有结果。
+# 旧实现只固定等 15 秒，且把「组件不存在」与「trigger 点不到」当同一件事。下面参数
+# 服务于「先等挂载、必要时补注脚本、再触发」这条链路。
+CAP_WIDGET_WAIT = 45              # 点击奖励后等待 cap-widget 渲染出来的秒数
+CAP_WIDGET_RELOAD_INTERVAL = 15   # 促发重新挂载的最小间隔（秒）
+CAP_WIDGET_RELOAD_LIMIT = 6       # 单次签到里促发重新挂载的最多次数
+CAP_STATE_LOG_INTERVAL = 30       # 轮询中重复记录 Cap 状态/重试补注的间隔（秒）
+
+
+def read_cap_state(driver):
+    """读取 Cap 组件的 PoW 状态。
+
+    PoW 完成的可靠信号只有两种：document 上的 solve 事件、或组件上的 token
+    属性。data-state 在部分版本不更新，不能单独作为判定依据。
+
+    返回 dict（读取失败返回空 dict）：has_widget / state / solve_count / has_token
+    """
+    try:
+        raw = driver.execute_script("""
+            const w = document.querySelector('cap-widget');
+            let token = '';
+            if (w) {
+              token = w.getAttribute('data-cap-token') || w.getAttribute('data-token') || '';
+              if (!token && w.shadowRoot) {
+                const el = w.shadowRoot.querySelector('[data-cap-token]');
+                if (el) token = el.getAttribute('data-cap-token') || '';
+              }
+            }
+            const ev = (window.__capEvents || []).filter(e => e.t === 'solve');
+            return JSON.stringify({
+              has_widget: !!w,
+              state: w ? (w.getAttribute('data-state') || '') : '',
+              solve_count: ev.length,
+              has_token: !!token
+            });
+        """)
+        data = json.loads(raw) if raw else {}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def probe_cap_widget(driver):
+    """探测 cap-widget 的挂载情况（区别于 read_cap_state 的「算到哪一步」）。
+
+    本次失败账号的日志是「Cap组件: False」「Cap 状态: no-widget」，说明组件从未
+    渲染进签到弹窗，PoW 没有开始。这种情况必须再细分两种原因，处理方式完全不同：
+      * defined=False：承载组件的脚本没执行成功（浏览器日志里 ``Unexpected token '<'``
+        就是某个 JS 资源返回了 HTML），只能让浏览器重新拉一次脚本；
+      * defined=True 但 count=0：脚本在、组件没渲染，属于渲染时机问题，继续等即可。
+
+    返回 dict（读取失败返回空 dict）：defined / count / state / hasRoot /
+    hasTrigger / triggerDisabled / visible / resourceErrors
+    """
+    try:
+        raw = driver.execute_script("""
+            const defined = !!(window.customElements && window.customElements.get('cap-widget'));
+            const errs = (window.__capResourceErrors || []).slice(-4);
+            const w = document.querySelector('cap-widget');
+            if (!w) {
+              return JSON.stringify({defined: defined, count: 0, resourceErrors: errs});
+            }
+            const r = w.shadowRoot;
+            const t = r ? r.querySelector('.captcha-trigger') : null;
+            const rect = w.getBoundingClientRect();
+            return JSON.stringify({
+              defined: defined,
+              count: document.querySelectorAll('cap-widget').length,
+              state: w.getAttribute('data-state') || '',
+              hasRoot: !!r,
+              hasTrigger: !!t,
+              triggerDisabled: t ? t.hasAttribute('disabled') : null,
+              visible: rect.width > 0 && rect.height > 0,
+              resourceErrors: errs
+            });
+        """)
+        data = json.loads(raw) if raw else {}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def describe_cap_probe(probe):
+    """把 probe_cap_widget 的结果压成一行日志，避免多字段噪声。"""
+    if not probe:
+        return "读取失败"
+    count = int(probe.get('count') or 0)
+    if not count:
+        return "no-widget（组件未挂载，defined=%s）" % (
+            "True" if probe.get('defined') else "False")
+    return (
+        "widgets=%d defined=%s state=%s hasRoot=%s hasTrigger=%s disabled=%s visible=%s"
+        % (count, probe.get('defined'), probe.get('state') or "-",
+           probe.get('hasRoot'), probe.get('hasTrigger'),
+           probe.get('triggerDisabled'), probe.get('visible')))
+
+
+def repair_cap_asset(driver, logger_adapter):
+    """Cap 自定义元素未注册时，补注一次承载脚本（地址带 cache-bust）。
+
+    ``Unexpected token '<'`` 的含义是浏览器把 HTML 错误页当 JS 执行了：承载
+    cap-widget 的脚本这次没跑起来，自定义元素也就没注册，弹窗里自然不会出现组件。
+    这种失败靠多等一会无法恢复，只能让浏览器重新拉一次脚本，因此在原地址后追加
+    时间戳重新插入 script 标签。返回结果字符串仅用于日志。
+    """
+    try:
+        result = str(driver.execute_script("""
+            const defined = !!(window.customElements && window.customElements.get('cap-widget'));
+            if (defined) return 'already-defined';
+            const srcs = Array.from(document.querySelectorAll('script[src]'))
+                .map(s => s.src)
+                .filter(s => /cap/i.test(s));
+            if (!srcs.length) return 'no-script-src';
+            const url = srcs[0].split('?')[0] + '?v=' + Date.now();
+            const s = document.createElement('script');
+            s.src = url;
+            s.async = false;
+            document.head.appendChild(s);
+            return 'reinjected ' + url.slice(0, 120);
+        """))
+        logger_adapter.warning(f"Cap 脚本补注结果: {result}")
+        return result
+    except Exception as exc:
+        logger_adapter.warning(f"Cap 脚本补注失败: {type(exc).__name__}")
+        return "error"
+
+
+def reopen_checkin_modal(driver, logger_adapter):
+    """签到弹窗被关掉时重新打开，用于促发 Cap 组件重新初始化。
+
+    弹窗还在的情况下不做任何动作（重复点奖励按钮会多发一次无 token 的提交，
+    没有意义且增加风控暴露），只在弹窗消失后重新点入口按钮。
+    返回是否发生了重开动作。
+    """
+    modules = import_selenium_modules()
+    By = modules['By']
+    try:
+        modal_open = any(el.is_displayed()
+                         for el in driver.find_elements(By.CSS_SELECTOR, NEW_REWARD_CSS))
+    except Exception:
+        modal_open = False
+    if modal_open:
+        return False
+    try:
+        tasks = driver.find_elements(By.CSS_SELECTOR, NEW_TASK_CSS)
+    except Exception:
+        tasks = []
+    for task in tasks:
+        try:
+            if task.is_displayed() and NEW_CLAIM_KEYWORD in (task.text or ""):
+                task.click()
+                time.sleep(1.5)
+                logger_adapter.info("签到弹窗已关闭，重新打开以促发 Cap 组件挂载")
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def resubmit_reward(driver, logger_adapter):
+    """PoW 完成后重新提交一次签到。
+
+    服务端行为：/user/reward/tasks 在 cap_token 缺失/无效时返回 400 + code=10004。
+    前端只在点「500 积分」的瞬间发一次请求，那次请求若在 PoW 出 token 之前发出，
+    被拒后不会自动补发。因此必须由脚本在 solve 事件到达后重新点一次「500 积分」，
+    让前端带新 token 再发一次，否则该账号只能等下一轮整体重试。
+
+    返回 True 表示已重新点击；False 表示按钮不可用（已领取/弹窗关闭/文案变化）。
+    """
+    modules = import_selenium_modules()
+    By = modules['By']
+    ActionChains = modules['ActionChains']
+    target = None
+    try:
+        buttons = driver.find_elements(By.CSS_SELECTOR, NEW_REWARD_CSS)
+    except Exception:
+        return False
+    for btn in buttons:
+        try:
+            text = re.sub(r"\s+", "", btn.text or "")
+        except Exception:
+            continue
+        if REWARD_PATTERN.search(text):
+            target = btn
+            break
+    if target is None:
+        return False
+    try:
+        if not (target.is_displayed() and target.is_enabled()):
+            return False
+        # 用真实鼠标点击而非 JS click：与首次领取保持一致，降低被判脚本触发的概率
+        ActionChains(driver).move_to_element(target).pause(0.2).click().perform()
+        logger_adapter.info("Cap PoW 已就绪，重新点击 500 积分补提交签到")
+        return True
+    except Exception as exc:
+        logger_adapter.warning(f"补提交签到点击失败: {type(exc).__name__}")
+        return False
+
+
 def classify_checkin_button(text):
     """把按钮文案归类为 claim / done / blocked / empty / unknown。
 
@@ -761,20 +976,27 @@ def _cap_human_move(driver, times=3):
         pass
 
 
-def click_cap_trigger(driver, wait_seconds, logger_adapter):
+def click_cap_trigger(driver, wait_seconds, logger_adapter, retrigger=None):
     """点击 Cap 验证组件的触发按钮（雨云 2026-12 起改为点击触发模式）。
 
     cap-widget 是自定义元素 + open shadow DOM，触发按钮位于 shadowRoot 的
     .captcha-trigger，点击后才开始 PoW 计算；widget 就绪前带 disabled 属性。
     旧的隐形自动模式没有该按钮，等待结束仍找不到就返回 False，按原流程继续。
+
+    v3.0 起把「组件没挂载」当成独立状态处理：本次失败账号日志为
+    「Cap组件: False」「状态 no-widget」，组件压根没渲染，旧实现固定等 15 秒
+    只会白等到超时，且把「组件不存在」与「trigger 点不到」混为一谈。
+    现在等待期内会周期性探测挂载情况，自定义元素未注册时补注脚本，
+    并通过 retrigger 回调让调用方促发一次重新渲染。
     """
     modules = import_selenium_modules()
     By = modules['By']
+    ActionChains = modules['ActionChains']
     CLICK_JS = """
         const host = arguments[0];
         const root = host.shadowRoot;
         if (!root) return 'no-shadow-root';
-        const t = root.querySelector('.captcha-trigger');
+        const t = root.querySelector('.captcha-trigger') || root.querySelector('button');
         if (!t) return 'no-trigger';
         if (t.hasAttribute('disabled')) return 'disabled';
         t.click();
@@ -782,10 +1004,13 @@ def click_cap_trigger(driver, wait_seconds, logger_adapter):
     """
     deadline = time.time() + wait_seconds
     # 注入 solve/error 事件监听：Cap 的失败原因（PoW 超时、校验被拒）只能通过
-    # 组件事件获取，仅看 DOM 状态无法区分「算完了但被拒」与「没算完」
+    # 组件事件获取，仅看 DOM 状态无法区分「算完了但被拒」与「没算完」。
+    # v3.0 追加资源加载错误监听：脚本或 worker 资源被拒时只会以
+    # 「Unexpected token '<'」这种形式出现在 console，先落进数组便于事后定位。
     try:
         driver.execute_script("""
             window.__capEvents = window.__capEvents || [];
+            window.__capResourceErrors = window.__capResourceErrors || [];
             if (!window.__capDiagInstalled) {
               window.__capDiagInstalled = true;
               document.addEventListener('solve', function(e){
@@ -794,25 +1019,71 @@ def click_cap_trigger(driver, wait_seconds, logger_adapter):
               document.addEventListener('error', function(e){
                 try { var d = e.detail||{}; if (d && d.isCap) { window.__capEvents.push({t:'error', c:String(d.code||''), m:String(d.message||'').slice(0,120)}); } } catch(_) {}
               }, true);
+              window.addEventListener('error', function(e){
+                try {
+                  const t = e.target;
+                  if (t && (t.tagName === 'SCRIPT' || t.tagName === 'LINK')) {
+                    window.__capResourceErrors.push(
+                      '资源加载失败 ' + String(t.src || t.href || '').slice(0, 120));
+                  } else if (e.message) {
+                    window.__capResourceErrors.push(String(e.message).slice(0, 120));
+                  }
+                } catch(_) {}
+              }, true);
             }
         """)
     except Exception:
         pass
     # 点击前做少量真实鼠标位移，降低「零位移 JS 点击」被识别为脚本的概率
     _cap_human_move(driver)
-    # 提示 Cap 使用 2 个 solver worker：默认可能占满全部核心，
-    # 导致 instrumentation 脚本抢不到 CPU 而在 20 秒内无法应答（instr_timeout）
+    # Cap solver 的 worker 数：不设置时组件会占满可用核心，与并发运行的另一个
+    # Chrome 抢 CPU —— 这是同机并发时 PoW 从 30 秒级拖到 130 秒级的直接原因。
+    # 由 CAP_WORKER_COUNT 控制，默认 1：并发场景下算力应留给 PoW 本身而非并行度。
+    cap_workers = _safe_int_value(
+        os.getenv("CAP_WORKER_COUNT"), 1, "CAP_WORKER_COUNT", min_value=1)
     try:
         driver.execute_script(
             "const w=document.querySelector('cap-widget');"
-            "if(w) w.setAttribute('data-cap-worker-count','2');")
+            f"if(w) w.setAttribute('data-cap-worker-count','{cap_workers}');")
     except Exception:
         pass
     # 记录最后一次点击尝试的状态，供超时后的诊断使用。
     # 此前该变量未初始化：一旦点击循环超时走到下面的告警分支，会抛 NameError
     # 而不是输出诊断，导致「Cap 未出现」这类失败被伪装成脚本异常。
     last_state = "init"
+    last_reload_at = 0.0
+    reload_count = 0
+    last_probe_log_at = 0.0
     while time.time() < deadline:
+        now = time.time()  # v3.0: 提到循环开头，count>0 分支也要用到
+        probe = probe_cap_widget(driver)
+        if not int(probe.get('count') or 0):
+            # 组件不存在：等下去也不会出现 trigger，先定位「脚本没注册」还是
+            # 「脚本在但没渲染」，并按需补注脚本 / 促发重新渲染
+            last_state = "no-widget"
+            now = time.time()
+            if now - last_probe_log_at >= CAP_STATE_LOG_INTERVAL:
+                last_probe_log_at = now
+                logger_adapter.warning(f"等待 Cap 组件渲染: {describe_cap_probe(probe)}")
+                if probe and not probe.get('defined'):
+                    logger_adapter.warning(
+                        "Cap 自定义元素未注册，按资源加载失败处理，尝试补注脚本")
+                    repair_cap_asset(driver, logger_adapter)
+                if probe.get('resourceErrors'):
+                    logger_adapter.warning(
+                        f"Cap 资源错误: {probe.get('resourceErrors')}")
+            if (retrigger is not None and reload_count < CAP_WIDGET_RELOAD_LIMIT
+                    and now - last_reload_at >= CAP_WIDGET_RELOAD_INTERVAL):
+                last_reload_at = now
+                reload_count += 1
+                try:
+                    retriggered = retrigger()
+                except Exception as retrigger_error:
+                    retriggered = f"异常 {type(retrigger_error).__name__}"
+                logger_adapter.info(
+                    f"促发 Cap 组件重新渲染（第 {reload_count} 次）: {retriggered}")
+            time.sleep(1.0)
+            continue
         try:
             widgets = driver.find_elements(By.CSS_SELECTOR, "cap-widget")
         except Exception:
@@ -826,7 +1097,17 @@ def click_cap_trigger(driver, wait_seconds, logger_adapter):
             if state == "clicked":
                 logger_adapter.info("已点击 Cap 点击验证按钮，等待 PoW 计算")
                 return True
-        time.sleep(0.4)
+            if state in ("no-trigger", "no-shadow-root"):
+                # trigger 查不到时，改成对组件本体做一次真实鼠标点击：部分版本
+                # 把入口画在 host 自身的盒子上，shadowRoot 里没有对应节点。
+                try:
+                    ActionChains(driver).move_to_element(widget).pause(0.2).click().perform()
+                    logger_adapter.info(
+                        f"Cap 触发按钮未定位（{state}），已对组件本体尝试点击")
+                    return True
+                except Exception:
+                    pass
+        time.sleep(0.6)
     # 失败时输出结构诊断：widget 是否存在、shadowRoot 内 trigger 状态。
     # 只输出结构属性、不涉及页面文本，符合既有隐私约定。
     # 此前失败只报「等不到已领取」，无法区分是选择器失配还是 PoW 未完成。
@@ -1113,6 +1394,34 @@ def read_points(driver):
         logger.debug(f"读取积分失败: {type(points_error).__name__}")
         return None
 
+
+def safe_read_points(driver, fallback=None):
+    """失败路径也尽量回填「当前积分」。
+
+    失败账号的积分同样要进通知，否则明细里只剩一个 0，无法区分
+    「没签到」和「本来就没有积分」。driver 仍存活时读一次页面积分，
+    读不到则退回 fallback（例如签到前快照），再不行返回 fallback/None 表示未知。
+    """
+    try:
+        if driver is not None:
+            points = read_points(driver)
+            if points is not None:
+                return points
+    except Exception as points_error:
+        logger.debug(f"失败路径读取积分异常: {type(points_error).__name__}")
+    return fallback
+
+
+def format_points(points):
+    """通知里的积分展示：0/None 统一显示「未获取」，避免把「没读到」说成 0 积分。"""
+    try:
+        value = int(points)
+    except (TypeError, ValueError):
+        value = 0
+    if value <= 0:
+        return "未获取"
+    return f"{value}（约 ¥{value / 2000:.2f}）"
+
 def get_url_from_style(style):
     import re
     # 与验证码样式解析同理：re.search 返回 None 时直接 .group(1) 会抛误导性 AttributeError
@@ -1343,7 +1652,7 @@ def run_checkin(account_user=None, account_pwd=None):
                                f"请检查 Secrets 中的 RAINYUN_USER / RAINYUN_PASS")
                 logger_adapter.error(f"登录失败: {fail_reason}")
                 return {
-                    'status': False, 'msg': fail_reason, 'points': 0,
+                    'status': False, 'msg': fail_reason, 'points': safe_read_points(driver),
                     'username': masked_user,
                     'retries': retry_stats['count'],
                     'already_done': already_done
@@ -1355,7 +1664,7 @@ def run_checkin(account_user=None, account_pwd=None):
                     f"登录超时（30 秒内无跳转也无错误提示），当前页面: {current_url}"
                     f" | 登录表单仍在: {login_form_present}")
                 return {
-                    'status': False, 'msg': '登录超时（30 秒内无跳转也无错误提示）', 'points': 0,
+                    'status': False, 'msg': '登录超时（30 秒内无跳转也无错误提示）', 'points': safe_read_points(driver),
                     'username': masked_user,
                     'retries': retry_stats['count'],
                     'already_done': already_done
@@ -1376,7 +1685,7 @@ def run_checkin(account_user=None, account_pwd=None):
             logger_adapter.error(f"未定位到签到入口，当前 URL: {driver.current_url}")
             dump_page_hints(driver)
             return {
-                'status': False, 'msg': '未找到签到按钮（页面结构可能已更新）', 'points': 0,
+                'status': False, 'msg': '未找到签到按钮（页面结构可能已更新）', 'points': safe_read_points(driver),
                 'username': masked_user,
                 'retries': retry_stats['count'],
                 'already_done': already_done
@@ -1394,7 +1703,7 @@ def run_checkin(account_user=None, account_pwd=None):
             return {
                 'status': False,
                 'msg': '签到按钮文本为空' if kind == "empty" else '签到按钮文案无法识别',
-                'points': 0,
+                'points': safe_read_points(driver),
                 'username': masked_user,
                 'retries': retry_stats['count'],
                 'already_done': already_done
@@ -1408,7 +1717,7 @@ def run_checkin(account_user=None, account_pwd=None):
             return {
                 'status': False,
                 'msg': f'账号状态为「{btn_text}」，需先完成绑定或实名认证',
-                'points': 0,
+                'points': safe_read_points(driver),
                 'username': masked_user,
                 'retries': retry_stats['count'],
                 'already_done': already_done,
@@ -1417,8 +1726,17 @@ def run_checkin(account_user=None, account_pwd=None):
                 'retryable': False
             }
 
+        # 预置判定变量：`if not verified` 在两个分支之后统一执行，而 done 分支
+        # 不经过下面的领取流程。不预置会在「今日已签到」路径上抛 NameError
+        # （verified 未赋值），进而被外层 except 吞成「执行异常」。
+        verified = False
+        cap400_seen = False
         if kind == "done":
             already_done = True
+            # 入口按钮已是「已签到/已完成」= 今日目标已达成，按成功收尾；
+            # 否则会落进 `if not verified` 被误判为失败
+            verified = True
+            verify_reason = f"入口按钮显示 [{btn_text}]，今日已完成"
             logger_adapter.info(f"今日已签到（按钮显示: {btn_text}）")
         else:
             points_before = read_points(driver)
@@ -1435,7 +1753,19 @@ def run_checkin(account_user=None, account_pwd=None):
                 logger_adapter.info(
                     f"选择签到奖励: {'500 积分' if reward_matched else '回退首个按钮'}")
                 reward.click()
-                click_cap_trigger(driver, 10, logger_adapter)
+                # Cap 组件是异步挂载的，10 秒窗口在并发场景下会不够；而且
+                # 「没点到 trigger」意味着 PoW 根本没启动，后面那次提交必然 400，
+                # 所以点不到时必须补一次，而不是当作已触发继续往下走。
+                # v3.0：本次失败账号是「组件未挂载」而非「trigger 点不到」，
+                # 因此等待期间允许通过 retrigger 促发重新渲染（弹窗被关掉时重开）。
+                cap_retrigger = lambda: reopen_checkin_modal(driver, logger_adapter)
+                if not click_cap_trigger(driver, CAP_WIDGET_WAIT, logger_adapter,
+                                         retrigger=cap_retrigger):
+                    logger_adapter.warning(
+                        f"未点击到 Cap 触发按钮，2 秒后再等一轮（{CAP_WIDGET_WAIT}s）")
+                    time.sleep(2)
+                    click_cap_trigger(driver, CAP_WIDGET_WAIT, logger_adapter,
+                                      retrigger=cap_retrigger)
             else:
                 logger_adapter.info("点击领取奖励")
                 earn.click()
@@ -1463,29 +1793,43 @@ def run_checkin(account_user=None, account_pwd=None):
             # 新版需要等 Cap PoW 计算与领取生效。实测约 13~35 秒完成，窗口取 120 秒
             # （约 3.5 倍余量）。工作流超时已放宽到 45 分钟，6 个账号全部卡住时
             # 3 批并发约需 31 分钟仍在上限内，无需为压缩总时长而牺牲 PoW 变慢的容忍度
-            poll_deadline = time.time() + (120 if is_new_ui else 8)
+            poll_deadline = time.time() + (POLL_WINDOW_NEW_UI if is_new_ui else 8)
             diag_logged = False
-            cap_state_logged = False
+            # Cap 状态记录/自愈节流：原实现只记录一次就不再过问，组件没渲染时
+            # 干等满 240 秒；改为按 CAP_STATE_LOG_INTERVAL 周期复查并尝试补注脚本
+            cap_state_logged_at = 0.0
+            cap_repair_count = 0
+            # Cap 补提交状态。cap400_seen：本次签到收到过 cap_token 缺失的 400；
+            # resubmit_count/last_resubmit_at：补提交次数与节流时间；
+            # solve_count_before：基线 solve 事件数，用于判断「PoW 刚刚完成」
+            cap400_seen = False
+            resubmit_count = 0
+            last_resubmit_at = 0.0
+            solve_count_before = int(read_cap_state(driver).get('solve_count') or 0)
             while time.time() < poll_deadline:
                 time.sleep(3 if is_new_ui else 2)
                 status_text = ""
-                # Cap 组件状态与 console 错误：用于判断 PoW 是否被拒绝/超时
-                if is_new_ui and not cap_state_logged:
-                    try:
-                        cap_state = driver.execute_script("""
-                            const w = document.querySelector('cap-widget');
-                            if (!w) return 'no-widget';
-                            const r = w.shadowRoot;
-                            return JSON.stringify({
-                                state: w.getAttribute('data-state') || '',
-                                hasRoot: !!r,
-                                text: r ? (r.textContent || '').replace(/\\s+/g, ' ').slice(0, 60) : ''
-                            });
-                        """)
-                        logger_adapter.info(f"Cap 状态: {cap_state}")
-                        cap_state_logged = True
-                    except Exception:
-                        cap_state_logged = True
+                # Cap 组件状态与 console 错误：用于判断 PoW 是否被拒绝/超时。
+                # v3.0 改为周期性复查：本次失败账号整轮都是 no-widget，只记一次
+                # 等于放弃排查。未挂载时按 defined 区分「脚本没跑起来」与「没渲染」，
+                # 前者补注脚本，后者只等待并留痕。
+                if is_new_ui and time.time() - cap_state_logged_at >= CAP_STATE_LOG_INTERVAL:
+                    cap_state_logged_at = time.time()
+                    cap_probe = probe_cap_widget(driver)
+                    logger_adapter.info(f"Cap 状态: {describe_cap_probe(cap_probe)}")
+                    if not int(cap_probe.get('count') or 0):
+                        if cap_probe and not cap_probe.get('defined'):
+                            if cap_repair_count < CAP_WIDGET_RELOAD_LIMIT:
+                                cap_repair_count += 1
+                                logger_adapter.warning(
+                                    f"Cap 自定义元素未注册，第 {cap_repair_count} 次补注脚本")
+                                repair_cap_asset(driver, logger_adapter)
+                        else:
+                            logger_adapter.warning(
+                                "Cap 组件尚未渲染进签到弹窗，继续等待挂载")
+                        if cap_probe.get('resourceErrors'):
+                            logger_adapter.warning(
+                                f"Cap 资源错误: {cap_probe.get('resourceErrors')}")
                 if is_new_ui:
                     # 持续采集新增日志：redeem 403 / API 400 这类拒绝通常出现在
                     # 点击后 10 秒以上，只在第一轮采集会漏掉关键证据
@@ -1508,10 +1852,11 @@ def run_checkin(account_user=None, account_pwd=None):
                                 # code=10004。它不是「未绑定」也不是「已签到」，
                                 # 而是人机验证未通过，避免再按绑定方向误判。
                                 if 'reward/tasks' in low and '400' in low:
+                                    cap400_seen = True
                                     logger_adapter.warning(
                                         "签到接口返回 400：按同类实现对应 code=10004，"
                                         "表示 cap_token 缺失或无效（人机验证未通过），"
-                                        "并非未绑定或已签到")
+                                        "并非未绑定或已签到；将在 Cap PoW 就绪后补提交")
                     except Exception:
                         pass
                 # 诊断：签到结果通常以 toast 呈现（「签到成功」/「今日已签到」），
@@ -1552,6 +1897,26 @@ def run_checkin(account_user=None, account_pwd=None):
                     except Exception as captcha_error:
                         logger_adapter.warning(
                             f"迟到验证码处理异常: {type(captcha_error).__name__}")
+                # Cap 补提交：PoW 完成（solve 事件增加或组件已带 token）后重新点一次
+                # 奖励按钮。原实现只被动等 UI 变化，token 姗姗来迟时那次 400 永远
+                # 不会被补发，账号1 的失败就是这条路径
+                if is_new_ui and resubmit_count < CAP_RESUBMIT_LIMIT:
+                    cap_now = read_cap_state(driver)
+                    solve_now = int(cap_now.get('solve_count') or 0)
+                    cap_solved = solve_now > solve_count_before or bool(cap_now.get('has_token'))
+                    if (cap_solved
+                            and time.time() - last_resubmit_at >= CAP_RESUBMIT_INTERVAL):
+                        if resubmit_reward(driver, logger_adapter):
+                            resubmit_count += 1
+                            last_resubmit_at = time.time()
+                            solve_count_before = solve_now
+                            cap400_seen = False
+                            # 补提交后重新给足确认窗口：PoW 慢的账号需要更长时间才出「已领取」
+                            poll_deadline = max(
+                                poll_deadline, time.time() + CAP_RESUBMIT_EXTEND)
+                        else:
+                            # 按钮已不可点通常意味着已领取/弹窗关闭，下一轮轮询会读到状态
+                            last_resubmit_at = time.time()
                 try:
                     if is_new_ui:
                         # 新版完成信号：弹窗内状态变「已领取」，或入口按钮变「已完成」
@@ -1586,7 +1951,7 @@ def run_checkin(account_user=None, account_pwd=None):
                             return {
                                 'status': False,
                                 'msg': f'签到前需完成前置条件: {title_text[:30]}',
-                                'points': 0,
+                                'points': safe_read_points(driver),
                                 'username': masked_user,
                                 'retries': retry_stats['count'],
                                 'already_done': already_done,
@@ -1636,6 +2001,22 @@ def run_checkin(account_user=None, account_pwd=None):
                 # 走到这里说明点了「去签到」却没等到「已领取 / 已完成」。
                 # 此时不能当作成功：否则会写入当日状态、后续运行全部跳过，
                 # 真正的未领取被永久掩盖。返回失败交由重试机制处理。
+                cap_final = read_cap_state(driver)
+                cap_probe_final = probe_cap_widget(driver)
+                if not int(cap_probe_final.get('count') or 0):
+                    # 组件从未渲染：与「渲染了但 PoW 没算完」是两种问题，
+                    # 前者再重试也是同样结果，失败原因必须写清楚
+                    verify_reason += (
+                        "；Cap 组件始终未渲染（defined=%s），PoW 未启动"
+                        % ("True" if cap_probe_final.get('defined') else "False"))
+                    if cap_probe_final.get('resourceErrors'):
+                        logger_adapter.warning(
+                            f"Cap 资源错误: {cap_probe_final.get('resourceErrors')}")
+                elif not (cap_final.get('has_token')
+                          or int(cap_final.get('solve_count') or 0) > 0):
+                    verify_reason += "；Cap PoW 在窗口内未完成（cap_token 始终缺失）"
+                elif cap400_seen:
+                    verify_reason += "；PoW 已完成但补提交仍被 400 拒绝"
                 logger_adapter.warning(f"点击后未能确认签到生效（{verify_reason}）")
                 # 输出 Cap 事件：solve 存在说明 PoW 已完成、问题在兑换环节；
                 # error 存在则能直接看到拒绝原因，避免只能从 DOM 反推
@@ -1651,7 +2032,7 @@ def run_checkin(account_user=None, account_pwd=None):
                 return {
                     'status': False,
                     'msg': f'点击后未能确认签到生效（{verify_reason}）',
-                    'points': points_before if points_before is not None else 0,
+                    'points': safe_read_points(driver, points_before),
                     'username': masked_user,
                     'retries': retry_stats['count'],
                     'already_done': already_done
@@ -1682,7 +2063,7 @@ def run_checkin(account_user=None, account_pwd=None):
         return {
             'status': False,
             'msg': f'执行异常: {str(e)[:50]}...',
-            'points': 0,
+            'points': safe_read_points(driver),
             'username': masked_user,
             'retries': retry_stats['count'],
             'already_done': already_done
@@ -1770,13 +2151,17 @@ def run_all_accounts():
     # 处理完再取日期会把前一天的签到记成第二天，导致次日被误判为已完成。
     run_date = beijing_today()
 
-    # 兼容读取：优先工作流配置的 MAX_RETRIES，其次旧名 CHECKIN_MAX_RETRIES，默认 2
+    # 兼容读取：优先工作流配置的 MAX_RETRIES，其次旧名 CHECKIN_MAX_RETRIES，默认 1
+    # 默认 1 = 失败账号「最多重试一次」（首次尝试 + 1 次重试），
+    # 原默认 2（最多 3 次）在多账号 + 单账号 2~3 分钟的耗时下会吃掉大量运行额度。
     # min_value=0：负数会让 while 条件首次即失败，导致一个账号都不签
     max_retries = _safe_int_value(
-        os.getenv("MAX_RETRIES") or os.getenv("CHECKIN_MAX_RETRIES"), 2, "MAX_RETRIES", min_value=0)
+        os.getenv("MAX_RETRIES") or os.getenv("CHECKIN_MAX_RETRIES"), 1, "MAX_RETRIES", min_value=0)
     # min_value=1：ThreadPoolExecutor 拒绝非正数；上限 4：单实例 Chrome 约 300–500MB，
-    # 并发过高会耗尽 runner 内存导致整轮失败
-    max_workers = min(_safe_int_env("MAX_WORKERS", 2, min_value=1), 4)
+    # 并发过高会耗尽 runner 内存导致整轮失败。
+    # 默认 1（串行）：并发跑 Cap PoW 会互相抢 CPU，PoW 从 30 秒级拖到 130 秒级，
+    # 反而更容易被判失败；需要并发时显式设置 MAX_WORKERS>1
+    max_workers = min(_safe_int_env("MAX_WORKERS", 1, min_value=1), 4)
     # 账号启动间隔上限（秒）：错峰启动降低同源风控概率，行为与原实现一致
     stagger_delay = _safe_int_env("MAX_DELAY", 15, min_value=0)
 
@@ -1912,8 +2297,11 @@ def run_all_accounts():
 
     if accounts:
         notify_enabled = os.getenv("NOTIFY_ENABLED", "true").strip().lower() != "false"
+        # 默认 false：每轮都推送（含全部已签到的场景），需要去重时显式开启
+        skip_all_done = os.getenv("NOTIFY_SKIP_ALL_DONE", "false").strip().lower() == "true"
         skip_notify, skip_reason = should_skip_notify(
-            final_results, failed_count, len(accounts), notify_enabled, notify_only_failure)
+            final_results, failed_count, len(accounts), notify_enabled, notify_only_failure,
+            skip_all_done)
         if skip_notify:
             logger.info(skip_reason)
         else:
@@ -1958,11 +2346,18 @@ def run_all_accounts():
                 for i, result in enumerate(final_results, 1):
                     if not result:
                         # 理论上不应出现（异常路径已补占位结果），保留兜底以免明细缺行
-                        notification_content += f"\n{i}. 未执行（任务未返回结果）"
+                        notification_content += (
+                            f"\n{i}. 未执行（任务未返回结果）｜当前积分 未获取")
                     elif result['status']:
-                        notification_content += f"\n{i}. {result['username']}: ✅ 成功 - 积分 {result['points']}"
+                        notification_content += (
+                            f"\n{i}. {result['username']}: ✅ 成功 - 积分 "
+                            f"{format_points(result.get('points'))}")
                     else:
-                        notification_content += f"\n{i}. {result['username']}: ❌ 失败 - {result['msg']}"
+                        # 失败账号也要带上当前积分：只报失败原因时无法判断
+                        # 该账号余额是否受影响，用户仍需看到「当前的积分结果」
+                        notification_content += (
+                            f"\n{i}. {result['username']}: ❌ 失败 - {result['msg']}"
+                            f"｜当前积分 {format_points(result.get('points'))}")
                 
                 send_result = notify.send(notification_title, notification_content)
                 # 三态语义：ok=已送达；skipped=运维按 SKIP_PUSH_TITLE 主动跳过（不算失败，
@@ -1997,7 +2392,7 @@ if __name__ == "__main__":
     # 配置（timeout/debug/linux/user/pwd）与 logger 已在模块级初始化，此处不再重复定义
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
-    ver = "2.7 (Selenium + Cap PoW)"
+    ver = "3.0 (Selenium + Cap PoW)"
     logger.info("------------------------------------------------------------------")
     logger.info(f"雨云自动签到工作流 v{ver}")
     logger.info("------------------------------------------------------------------")
