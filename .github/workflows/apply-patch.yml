@@ -5,7 +5,6 @@ on:
 
 permissions:
   contents: write
-  workflows: write
 
 jobs:
   apply:
@@ -20,6 +19,8 @@ jobs:
           echo "patch file: $ZIPFILE"
           test -n "$ZIPFILE"
           unzip -o "$ZIPFILE"
+          # workflow file is updated via web editor; restore it here so the token can push
+          git checkout -- .github/workflows/rainyun-sign.yml
           rm -f "$ZIPFILE"
           echo '--- git status ---'
           git status --short
