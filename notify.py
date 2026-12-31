@@ -384,12 +384,14 @@ def pushplus_bot(title: str, content: str) -> None:
         return
     print("PUSHPLUS 服务启动")
 
-    url = "http://www.pushplus.plus/send"
+    url = "https://www.pushplus.plus/send"
     data = {
         "token": push_config.get("PUSH_PLUS_TOKEN"),
         "title": title,
         "content": content,
         "topic": push_config.get("PUSH_PLUS_USER"),
+        # txt 模板按纯文本渲染，保留通知里的换行，微信端读起来更清楚
+        "template": "txt",
     }
     body = json.dumps(data).encode(encoding="utf-8")
     headers = {"Content-Type": "application/json"}
@@ -399,7 +401,7 @@ def pushplus_bot(title: str, content: str) -> None:
         print("PUSHPLUS 推送成功！")
 
     else:
-        url_old = "http://pushplus.hxtrip.com/send"
+        url_old = "https://pushplus.hxtrip.com/send"
         headers["Accept"] = "application/json"
         response = requests.post(url=url_old, data=body, headers=headers, timeout=15).json()
 

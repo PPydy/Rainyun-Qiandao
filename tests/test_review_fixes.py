@@ -268,9 +268,15 @@ class SingleOptionNoFallbackTests(unittest.TestCase):
 class BlockedNotRetryableTests(unittest.TestCase):
     """缺陷：需绑定/实名属于不可重试错误，原实现仍会重试 3 轮空耗运行时长。"""
 
-    def test_blocked_returns_not_retryable(self):
-        src = open(rainyun.__file__, encoding="utf-8").read()
-        self.assertIn("'retryable': False", src, "blocked 分支应标记 retryable=False")
+    def test_run_checkin_source_has_no_signin_actions(self):
+        """改造后核心流程只能登录 + 读积分，不允许任何签到/领奖/验证调用。"""
+        import inspect
+        body = inspect.getsource(rainyun.run_checkin)
+        for forbidden in ("locate_checkin_task(", "pick_reward_button(",
+                          "click_cap_trigger(", "resubmit_reward(",
+                          "reward.click(", "earn.click("):
+            self.assertNotIn(forbidden, body, f"run_checkin 不应再调用 {forbidden}")
+        self.assertIn("read_points(driver)", body)
 
     def test_run_all_accounts_honours_retryable_flag(self):
         src = open(rainyun.__file__, encoding="utf-8").read()
@@ -331,12 +337,8 @@ class CapTriggerTimeoutTests(unittest.TestCase):
             f"应输出「未点击到 Cap」诊断而不是抛异常，实际告警: {warnings}")
 
 
-class RunCheckinBranchTests(unittest.TestCase):
-    """缺陷：run_checkin（核心签到流程）此前没有任何直接测试，
-    last_state 未定义这类问题只能靠静态检查或有真实运行时才暴露。
-
-    这里用 mock 覆盖三个关键分支：入口未定位 / 需绑定（不可重试） / 今日已签到。
-    """
+class PointsQueryBranchTests(unittest.TestCase):
+    """改造后 run_checkin 只做登录 + 读积分，用 mock 覆盖成功/失败/无点击三个分支。"""
 
     EARN_URL = "https://app.rainyun.com/account/reward/earn"
 
@@ -354,48 +356,48 @@ class RunCheckinBranchTests(unittest.TestCase):
             'TimeoutException': TimeoutException,
         }
 
-    def _run(self, driver, locate_return):
+    def _run(self, driver, points_return):
         with patch.object(rainyun, "import_selenium_modules",
                           return_value=self._fake_modules()), \
              patch.object(rainyun, "init_selenium", return_value=driver), \
              patch.object(rainyun, "check_rainyun_blocked", return_value=False), \
              patch.object(rainyun, "load_cookies", return_value=False), \
-             patch.object(rainyun, "locate_checkin_task", return_value=locate_return), \
+             patch.object(rainyun, "locate_checkin_task", return_value=(None, False)) as locate, \
+             patch.object(rainyun, "classify_checkin_button") as classify, \
+             patch.object(rainyun, "pick_reward_button") as pick, \
+             patch.object(rainyun, "click_cap_trigger") as cap, \
+             patch.object(rainyun, "resubmit_reward") as resubmit, \
              patch.object(rainyun, "dump_page_hints"), \
-             patch.object(rainyun, "read_points", return_value=1000), \
+             patch.object(rainyun, "read_points", return_value=points_return), \
              patch.object(rainyun.time, "sleep", return_value=None):
-            return rainyun.run_checkin("user", "pwd")
+            result = rainyun.run_checkin("user", "pwd")
+        for mock in (locate, classify, pick, cap, resubmit):
+            mock.assert_not_called()
+        return result
 
     def _driver(self):
         driver = MagicMock()
         driver.current_url = self.EARN_URL
         return driver
 
-    def test_earn_element_missing_returns_failure(self):
-        result = self._run(self._driver(), (None, False))
-        self.assertFalse(result['status'])
-        self.assertIn("未找到签到按钮", result['msg'])
-        # 页面结构变化属可重试（下次可能恢复），不能误标为不可重试
-        self.assertNotEqual(result.get('retryable'), False)
+    def test_points_query_returns_points_without_any_checkin_action(self):
+        result = self._run(self._driver(), 1000)
+        self.assertTrue(result['status'])
+        self.assertEqual(result['points'], 1000)
+        self.assertIn("积分查询成功", result['msg'])
+        self.assertFalse(result['already_done'])
 
-    def test_blocked_entry_is_not_retryable(self):
-        earn = MagicMock()
-        earn.text = "每日签到 需绑定微信"
-        result = self._run(self._driver(), (earn, True))
+    def test_points_read_failure_returns_retryable_failure(self):
+        result = self._run(self._driver(), None)
         self.assertFalse(result['status'])
-        self.assertIs(result.get('retryable'), False,
-                      "需绑定/需实名属于不可重试错误")
-        self.assertIn("绑定", result['msg'])
+        self.assertIn("未读取到积分", result['msg'])
+        self.assertIsNone(result['points'])
+        self.assertTrue(result.get('retryable'))
 
-    def test_already_done_returns_success_with_flag(self):
-        earn = MagicMock()
-        earn.text = "每日签到 已完成"
-        result = self._run(self._driver(), (earn, True))
-        self.assertTrue(result['status'], f"已完成应视为成功，实际: {result}")
-        self.assertTrue(result['already_done'],
-                        "已完成必须标记 already_done，否则通知会谎报新领取")
-        # 已完成不应触发点击
-        earn.click.assert_not_called()
+    def test_no_element_click_during_query(self):
+        driver = self._driver()
+        self._run(driver, 880)
+        driver.find_element.return_value.click.assert_not_called()
 
 
 class ServerJChannelTests(unittest.TestCase):
